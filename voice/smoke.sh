@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run two fictional turns on each phone profile without microphone or speaker.
+# Run three read-only checks on each phone profile without microphone or speaker.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ANDROID_HOME:?Set ANDROID_HOME to the SDK root}"

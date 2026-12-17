@@ -1,6 +1,7 @@
 package com.thinkoff.tensorfold;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Build;
 import android.speech.*;
@@ -22,7 +23,13 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
     private static final int BG=0xff0e141b, PANEL=0xff1c2834, TEXT=0xfff3f6f9,
             SOFT=0xffafc0d1, GREEN=0xff72e4c4, RED=0xffffb09c;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final List<String> history = new ArrayList<>();
+    private String session = PhoneChat.session();
+    private boolean hasDraft, hasTurns;
+    private AlertDialog approval;
+    private int pace;
+    private Button paceButton;
+    private static final int[] FINISH = {1800,3200,4800}, RESTART = {900,1800,2800}, IDLE = {30,45,60};
+    private static final String[] PACES = {"Quick", "Relaxed", "Unhurried"};
     private SpeechLoop voice;
     private PhoneChat running;
     private String model;
@@ -90,6 +97,9 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         TextView name = label("OMP Voice",23,TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         row(title,name,true,0);
+        pace=getPreferences(0).getInt("pace",1);
+        paceButton=button(PACES[pace],this::showPace);
+        row(title,paceButton,false,4);
         reset=button("New",this::clear);
         row(title,reset,false,8);
         block(root,title,0);
@@ -106,7 +116,7 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         thread.setGravity(Gravity.TOP);
         scroll.addView(thread,new ScrollView.LayoutParams(-1,-2));
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        tips=label("Tap Start voice once, then take turns.\n\nAfter each reply, wait for Listening and ask a follow-up. Stop or leave the app to end voice mode.\n\nOn this phone  ·  Last 6 turns in memory\nBased on LocalFrontier by ThinkOff",16,SOFT);
+        tips=label("Tap Start voice. Try “Show my phone stats” or “How much storage do I have left?”\n\nPause to send, or keep talking. After each reply wait for Listening. Say “stop listening” to finish.\n\nPrivate OMP session  ·  Local models\nBased on LocalFrontier by ThinkOff",16,SOFT);
         block(thread,tips,24);
         status=label("Looking for Termux…",15,GREEN);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -128,7 +138,7 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
             if (a == EditorInfo.IME_ACTION_SEND || a == EditorInfo.IME_NULL) { typed(); return true; }
             return false;
         });
-        send=button("Send",this::typed);
+        send=button("Send",()->{ if (hasDraft) voice.sendDraft(); else typed(); });
         row(composer,input,true,0); row(composer,send,false,8);
         block(root,composer,8);
         setContentView(root);
@@ -136,6 +146,27 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         describe();
     }
 
+    @Override public int finishPause() { return FINISH[pace]; }
+    @Override public int restartPause() { return RESTART[pace]; }
+    @Override public int idleLimit() { return 1000*IDLE[pace]; }
+    @Override public void draft(String text) {
+        hasDraft=!text.isEmpty();
+        input.setHint(hasDraft ? text : "Or type a question");
+        send.setText(hasDraft ? "Send now" : "Send");
+        refresh();
+    }
+    private void showPace() {
+        String[] rows=new String[PACES.length];
+        for(int i=0;i<rows.length;i++) rows[i]=String.format(Locale.US,
+            "%s\n%.1f s to finish  ·  %.1f s after replies  ·  %d s idle",PACES[i],FINISH[i]/1000.,RESTART[i]/1000.,IDLE[i]);
+        new AlertDialog.Builder(this).setTitle("Conversation pace")
+            .setSingleChoiceItems(rows,pace,(d,index)->{
+                pace=index;
+                getPreferences(0).edit().putInt("pace",index).apply();
+                paceButton.setText(PACES[index]);
+                d.dismiss();
+            }).setNegativeButton("Cancel",null).show();
+    }
     private void checkSetup() {
         try {
             TermuxLink.load(this);
@@ -152,10 +183,13 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         if (running!=null || voice.active() || value.equals(model)) return;
         model=value;
         getPreferences(0).edit().putBoolean("large",PhoneChat.LARGE.equals(value)).apply();
+        session=PhoneChat.session();
+        hasTurns=false;
         describe(); refresh();
+        status.setText("New OMP session  ·  Model changed");
     }
     private void describe() {
-        metric.setText((model.equals(PhoneChat.SMALL) ? "Hexagon" : "TensorFold Fast") + "  ·  32K  ·  Local chat");
+        metric.setText((model.equals(PhoneChat.SMALL) ? "Hexagon" : "TensorFold Fast") + "  ·  32K  ·  OMP agent");
     }
     private void refresh() {
         boolean active=voice.active(), busy=running!=null;
@@ -171,13 +205,14 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         speak.setBackground(tile(active || busy ? RED : GREEN,20));
         speak.setTextColor(BG);
         speak.setAlpha(paired ? 1f : .45f);
-        send.setEnabled(paired && !busy && !active);
+        paceButton.setEnabled(!active && !busy);
+        send.setEnabled(paired && !busy && (!active || hasDraft));
         send.setAlpha(send.isEnabled() ? 1f : .4f);
-        input.setEnabled(send.isEnabled());
+        input.setEnabled(send.isEnabled() && !active);
     }
     private void clear() {
         stop();
-        history.clear();
+        session=PhoneChat.session(); hasTurns=false;
         thread.removeAllViews(); tips.setVisibility(View.VISIBLE); block(thread,tips,24);
         input.setText(""); describe();
         if (paired) status.setText("Ready  ·  New conversation");
@@ -190,6 +225,7 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         voice.toggle();
     }
     private void stop() {
+        if (approval!=null) approval.cancel();
         if (running!=null) {
             running.cancel();
             running=null;
@@ -220,6 +256,9 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
     private void bottom() { scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN)); }
     @Override public void transcript(String q) {
         if (!resumed || running!=null || !paired) return;
+        if (voice.active() && q.matches("(?i)(?:please )?(?:stop listening|end voice mode|stop voice)[.!?]*")) {
+            stop(); return;
+        }
         voice.generationStarted();
         tips.setVisibility(View.GONE);
         bubble(q,true);
@@ -229,26 +268,62 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
         PhoneChat job = new PhoneChat();
         running=job;
         refresh();
-        List<String> memory = new ArrayList<>(history);
-        String selected=model;
+        String selected=model, id=session;
         worker.execute(()->{
             try {
-                String answer=job.run(TermuxLink.load(this),PhoneChat.request(selected,memory,q),
-                        part->runOnUiThread(()->{
+                String answer=job.run(TermuxLink.load(this),id,selected,q,new PhoneChat.Events(){
+                    public void progress(String part) {
+                        runOnUiThread(()->{
                             if (running!=job || closed) return;
                             if (first==0) first=SystemClock.elapsedRealtime()-started;
                             output.setText(part);
                             voice.generationText(part);
                             bottom();
-                        }));
+                        });
+                    }
+                    public void status(String message,boolean fresh) {
+                        runOnUiThread(()->{
+                            if (running!=job || closed || approval!=null) return;
+                            if (fresh && hasTurns) {
+                                metric.setText("New OMP session  ·  Previous session ended");
+                                hasTurns=false;
+                            }
+                            if (first==0) status.setText(message);
+                        });
+                    }
+                    public boolean confirm(String detail) {
+                        CompletableFuture<Boolean> result=new CompletableFuture<>();
+                        runOnUiThread(()->{
+                            if (running!=job || !resumed || closed || result.isDone()) { result.complete(false); return; }
+                            status.setText("Review the action on screen");
+                            approval=new AlertDialog.Builder(VoiceActivity.this)
+                                .setTitle("Allow this action once?")
+                                .setMessage(detail)
+                                .setNegativeButton("Deny",(dialog,which)->result.complete(false))
+                                .setPositiveButton("Allow once",(dialog,which)->result.complete(true))
+                                .setOnCancelListener(d->result.complete(false)).create();
+                            approval.setOnDismissListener(d->{ approval=null; result.complete(false); });
+                            approval.show();
+                            approval.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+                        });
+                        try { return result.get(60,TimeUnit.SECONDS); }
+                        catch (Exception e) {
+                            result.complete(false);
+                            runOnUiThread(()->{ if (running==job && approval!=null) approval.cancel(); });
+                            return false;
+                        }
+                    }
+                });
                 runOnUiThread(()->{
                     if (running!=job || closed) return;
                     running=null;
-                    history.add(q); history.add(answer);
-                    while (history.size()>12) { history.remove(0); history.remove(0); }
+                    hasTurns=true;
+                    output.setText(answer); bottom();
+                    if (first==0) first=SystemClock.elapsedRealtime()-started;
                     if (!voice.active()) status.setText("Ready  ·  On device");
                     describe();
-                    metric.append(String.format(Locale.US,"  ·  First text %.2f s",first/1000.0));
+                    metric.append(String.format(Locale.US,"  ·  %.2f s",first/1000.0));
+                    if (job.tools>0) metric.append(job.tools==1 ? "  ·  1 tool" : "  ·  "+job.tools+" tools");
                     voice.generationFinished(answer,true);
                     refresh();
                 });
@@ -258,8 +333,7 @@ public final class VoiceActivity extends Activity implements SpeechLoop.Host {
                     running=null;
                     voice.generationFinished("",false);
                     String message=e.getClass()==IOException.class ? e.getMessage() : "Check Termux and try again.";
-                    if (message != null && message.startsWith("Link Termux")) paired=false;
-                    status.setText("Couldn’t finish  ·  Microphone off");
+                    status.setText("Stopped  ·  Microphone off");
                     output.setText(message);
                     refresh();
                 });

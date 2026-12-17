@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -eu
+cd "$HOME/.local/share/local-ai-mobile/voice"
+umask 077
+if [[ -s agent.pid ]] && ps -p "$(cat agent.pid)" -o args= 2>/dev/null | grep -q '[p]ython.*voice_agent.py'; then
+  exit 0
+fi
+nohup setsid python3 "$PWD/voice_agent.py" </dev/null >/dev/null 2>&1 &
+echo $! >agent.pid
+sleep .4
+kill -0 "$!" || exit 1

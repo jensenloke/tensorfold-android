@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -25,6 +26,10 @@ final class SpeechLoop {
         void transcript(String text);
         void voiceStatus(String text);
         void voiceActive(boolean active);
+        default int finishPause() { return 0; }
+        default int restartPause() { return 650; }
+        default int idleLimit() { return 0; }
+        default void draft(String text) {}
         default boolean missingLanguage() { return false; }
         default String recognitionLanguage() { return Locale.getDefault().toLanguageTag(); }
     }
@@ -32,6 +37,12 @@ final class SpeechLoop {
     private final Host host;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable listenTask = this::listen;
+    private final Runnable finishTask = this::sendDraft;
+    private final Runnable idleTask = this::idleTimeout;
+    private boolean idleExpired;
+    private final StringBuilder draft = new StringBuilder();
+    private long speechEnded;
+    private boolean hearing;
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean active, foreground, generating, ready, initializing, destroyed;
@@ -110,25 +121,75 @@ final class SpeechLoop {
             listenLater();
         }));
     }
+    private void resetInput() {
+        main.removeCallbacks(finishTask);
+        main.removeCallbacks(idleTask);
+        idleExpired = false;
+        draft.setLength(0);
+        hearing = false;
+        speechEnded = 0;
+        host.draft("");
+    }
+    void sendDraft() {
+        if (!active || !foreground || destroyed || generating || hearing || draft.length()==0) return;
+        String words = draft.toString();
+        disposeRecognizer();
+        main.removeCallbacks(listenTask);
+        resetInput();
+        host.transcript(words);
+    }
+    private void idleTimeout() {
+        // A recognizer may report speech at the end of each silent capture.
+        // Let an in-flight phrase finish once, without restarting the idle budget.
+        if (hearing && !idleExpired) {
+            idleExpired=true;
+            main.postDelayed(idleTask,12000);
+        } else fail("Paused after silence. Tap Start voice to resume.");
+    }
+    private void armIdle() {
+        if (host.idleLimit()>0) {
+            main.removeCallbacks(idleTask);
+            main.postDelayed(idleTask,host.idleLimit());
+        }
+    }
+    private void nextTurn() {
+        if (host.idleLimit()>0) host.voiceStatus("Your turn soon…");
+        scheduleListen(host.restartPause());
+    }
     private void listenLater() {
+        scheduleListen(host.idleLimit()>0 ? 120 : 650);
+    }
+    private void scheduleListen(int delay) {
         main.removeCallbacks(listenTask);
         if (active && foreground && ready && !generating && pending == 0)
-            main.postDelayed(listenTask, 650);
+            main.postDelayed(listenTask, delay);
     }
     private void listen() {
         if (Build.VERSION.SDK_INT < 31) { fail("On-device voice requires Android 12 or later."); return; }
         if (!active || !foreground || generating || pending != 0 || destroyed) return;
         disposeRecognizer();
+        if (host.idleLimit()>0 && !main.hasCallbacks(idleTask) && draft.length()==0) armIdle();
         final int epoch = recognitionEpoch;
         try {
             recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(activity);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 private boolean valid() { return epoch == recognitionEpoch && active && foreground && !destroyed; }
-                public void onReadyForSpeech(Bundle b) { if (valid()) host.voiceStatus("Listening… tap Voice off to pause"); }
-                public void onBeginningOfSpeech() { }
+                public void onReadyForSpeech(Bundle b) { if (valid()) host.voiceStatus(draft.length()==0 ? "Listening… tap Voice off to pause" : "Keep talking or wait to send…"); }
+                public void onBeginningOfSpeech() {
+                    if (!valid() || host.finishPause()==0) return;
+                    hearing=true;
+                    speechEnded=0;
+                    main.removeCallbacks(finishTask);
+                    host.draft("");
+                    host.voiceStatus("Listening… take your time");
+                }
                 public void onRmsChanged(float rms) { }
                 public void onBufferReceived(byte[] bytes) { }
-                public void onEndOfSpeech() { if (valid()) host.voiceStatus("Recognizing on device…"); }
+                public void onEndOfSpeech() {
+                    if (!valid()) return;
+                    speechEnded=SystemClock.elapsedRealtime();
+                    host.voiceStatus("Recognizing on device…");
+                }
                 public void onPartialResults(Bundle b) { }
                 public void onEvent(int type, Bundle b) { }
                 public void onError(int error) {
@@ -136,6 +197,17 @@ final class SpeechLoop {
                     disposeRecognizer();
                     if ((error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                             error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) && host.missingLanguage()) {
+                        listenLater();
+                        return;
+                    }
+                    if (host.idleLimit()>0 && (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                        if (hearing && draft.length()>0) {
+                            fail("Missed the end of that sentence. Tap Start voice to retry.");
+                            return;
+                        }
+                        hearing=false;
+                        if (idleExpired) { idleTimeout(); return; }
                         listenLater();
                         return;
                     }
@@ -147,9 +219,32 @@ final class SpeechLoop {
                     if (!valid()) return;
                     ArrayList<String> results = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     disposeRecognizer();
-                    if (results == null || results.isEmpty() || results.get(0).trim().isEmpty()) { listenLater(); return; }
+                    hearing=false;
+                    if (results == null || results.isEmpty() || results.get(0).trim().isEmpty()) {
+                        if (draft.length()>0) fail("Could not hear the whole question. Tap Start voice to retry.");
+                        else if (idleExpired) idleTimeout();
+                        else listenLater();
+                        return;
+                    }
                     silenceRetries = 0;
-                    host.transcript(results.get(0).trim());
+                    String text=results.get(0).trim();
+                    if (host.finishPause()==0) { host.transcript(text); return; }
+                    main.removeCallbacks(idleTask);
+                    idleExpired=false;
+                    main.removeCallbacks(finishTask);
+                    if (draft.length()>0) draft.append(' ');
+                    draft.append(text);
+                    if (draft.length()>1200) { fail("Question too long. Please ask in smaller parts."); return; }
+                    host.draft(draft.toString());
+                    // Some Android recognizers finalize very early and ignore the silence hint.
+                    // Reopen for a continuation and join its final transcript to this same turn.
+                    long elapsed=speechEnded==0 ? 0 : SystemClock.elapsedRealtime()-speechEnded;
+                    speechEnded=0;
+                    long remaining=Math.max(0, host.finishPause()-elapsed);
+                    if (remaining<350) { sendDraft(); return; }
+                    host.voiceStatus("Keep talking or wait to send…");
+                    main.postDelayed(finishTask,remaining);
+                    listenLater();
                 }
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
@@ -164,6 +259,7 @@ final class SpeechLoop {
     }
     void generationStarted() {
         generating = true;
+        resetInput();
         main.removeCallbacks(listenTask);
         disposeRecognizer();
         speechEpoch++;
@@ -182,7 +278,7 @@ final class SpeechLoop {
         if (!success || answer.trim().isEmpty()) { fail("Voice paused: generation stopped or failed."); return; }
         try { enqueue(stream.update(answer, true)); }
         catch (IllegalArgumentException e) { fail("Voice paused: streamed reply was revised."); return; }
-        if (pending == 0) listenLater();
+        if (pending == 0) nextTurn();
         else host.voiceStatus("Speaking… tap Stop to interrupt");
     }
     private int utteranceNumber;
@@ -205,7 +301,7 @@ final class SpeechLoop {
         if (pending > 0) pending--;
         if (pending == 0) {
             if (generating) host.voiceStatus("Thinking on device…");
-            else listenLater();
+            else nextTurn();
         }
     }
     private void disposeRecognizer() {
@@ -215,6 +311,7 @@ final class SpeechLoop {
     private void fail(String message) { stop(); host.voiceStatus(message); }
     void stop() {
         active = false;
+        resetInput();
         permissionPending = false;
         main.removeCallbacks(listenTask);
         disposeRecognizer();
