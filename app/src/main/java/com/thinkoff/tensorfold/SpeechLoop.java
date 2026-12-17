@@ -25,6 +25,8 @@ final class SpeechLoop {
         void transcript(String text);
         void voiceStatus(String text);
         void voiceActive(boolean active);
+        default boolean missingLanguage() { return false; }
+        default String recognitionLanguage() { return Locale.getDefault().toLanguageTag(); }
     }
     private final Activity activity;
     private final Host host;
@@ -132,6 +134,11 @@ final class SpeechLoop {
                 public void onError(int error) {
                     if (!valid()) return;
                     disposeRecognizer();
+                    if ((error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                            error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) && host.missingLanguage()) {
+                        listenLater();
+                        return;
+                    }
                     if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) && ++silenceRetries < 3) {
                         listenLater();
                     } else fail("Voice paused (recognition error " + error + "). Tap Voice to retry.");
@@ -147,7 +154,7 @@ final class SpeechLoop {
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, host.recognitionLanguage());
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, (long) silenceMillis);
